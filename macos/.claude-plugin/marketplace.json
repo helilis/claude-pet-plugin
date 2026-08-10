@@ -1,0 +1,12 @@
+{
+  "name": "claude-pet",
+  "owner": { "name": "lishuying" },
+  "plugins": [
+    {
+      "name": "claude-pet",
+      "description": "桌面浮动宠物,实时显示 Claude Code 会话状态,按终端窗口聚合、仅 macOS。",
+      "author": { "name": "lishuying" },
+      "source": "./claude-pet"
+    }
+  ]
+}

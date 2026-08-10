@@ -1,0 +1,33 @@
+{
+  "name": "codex-pet-windows",
+  "version": "1.0.0+codex.20260810112905",
+  "description": "Windows desktop pet that shows live Codex session status, aggregates multiple sessions, alerts for approvals, and focuses the matching terminal.",
+  "author": {
+    "name": "lishuying"
+  },
+  "license": "MIT",
+  "keywords": [
+    "pet",
+    "status",
+    "desktop",
+    "windows",
+    "codex",
+    "hooks"
+  ],
+  "interface": {
+    "displayName": "Codex Pet for Windows",
+    "shortDescription": "A desktop pet that mirrors live Codex session status.",
+    "longDescription": "Shows thinking, working, waiting for approval, completed, and idle states in a floating Windows desktop pet. Multiple Codex sessions are aggregated and each row can focus its terminal window.",
+    "developerName": "lishuying",
+    "category": "Productivity",
+    "capabilities": [
+      "Interactive",
+      "Local"
+    ],
+    "defaultPrompt": [
+      "Start the Codex desktop pet",
+      "Show Codex pet status"
+    ],
+    "brandColor": "#7C3AED"
+  }
+}

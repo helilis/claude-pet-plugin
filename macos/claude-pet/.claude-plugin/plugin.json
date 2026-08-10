@@ -1,0 +1,8 @@
+{
+  "name": "claude-pet",
+  "version": "1.1.0",
+  "description": "桌面浮动宠物,实时显示 Claude Code 会话状态(思考/干活/等待确认/完成),按终端窗口聚合、点击聚焦终端。仅 macOS。",
+  "author": { "name": "lishuying" },
+  "license": "MIT",
+  "keywords": ["pet", "status", "desktop", "macos", "hooks"]
+}
