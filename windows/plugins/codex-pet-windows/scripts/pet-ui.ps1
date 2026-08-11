@@ -8,6 +8,7 @@ if (-not ('CodexPet.WindowFocus' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace CodexPet {
     public static class WindowFocus {
@@ -16,12 +17,36 @@ namespace CodexPet {
         [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr window, int command);
         [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
         [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr window);
+        [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr window, uint flags);
         [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+        [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetClassName(IntPtr window, StringBuilder text, int count);
         [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint attach, uint attachTo, bool value);
         [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
 
-        public static bool Activate(long handle) {
+        public static long RootHandle(long handle) {
             var window = new IntPtr(handle);
+            if (window == IntPtr.Zero) return 0;
+            var root = GetAncestor(window, 2);
+            return (root == IntPtr.Zero ? window : root).ToInt64();
+        }
+
+        public static string ClassName(long handle) {
+            var text = new StringBuilder(256);
+            GetClassName(new IntPtr(RootHandle(handle)), text, text.Capacity);
+            return text.ToString();
+        }
+
+        public static bool IsPreferredTerminal(long handle) {
+            var name = ClassName(handle);
+            return name.Equals("CASCADIA_HOSTING_WINDOW_CLASS", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("ConsoleWindowClass", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("VirtualConsoleClass", StringComparison.OrdinalIgnoreCase)
+                || name.IndexOf("mintty", StringComparison.OrdinalIgnoreCase) >= 0
+                || name.IndexOf("PuTTY", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        public static bool Activate(long handle) {
+            var window = new IntPtr(RootHandle(handle));
             if (window == IntPtr.Zero || !IsWindow(window)) return false;
             if (IsIconic(window)) ShowWindowAsync(window, 9);
             uint processId;
@@ -206,6 +231,31 @@ function Get-PetSessions {
             }
             if ($displayName.Length -gt 13) { $displayName = $displayName.Substring(0, 13) + [char]0x2026 }
             $item | Add-Member -NotePropertyName display_name -NotePropertyValue $displayName -Force
+            $windowHandle = if ($item.window_handle) { [long]$item.window_handle } else { 0L }
+            $rootHandle = if ($windowHandle -ne 0) { [CodexPet.WindowFocus]::RootHandle($windowHandle) } else { 0L }
+            $shellWindowKey = [string]$item.shell_window_key
+            $storedWindowClass = [string]$item.window_class
+            $storedTerminalClass = $storedWindowClass -in @(
+                'CASCADIA_HOSTING_WINDOW_CLASS',
+                'ConsoleWindowClass',
+                'VirtualConsoleClass'
+            ) -or $storedWindowClass -match '(?i)mintty|PuTTY'
+            $isPreferredTerminal = $rootHandle -ne 0 -and (
+                [CodexPet.WindowFocus]::IsPreferredTerminal($rootHandle) -or
+                $storedTerminalClass -or
+                ($storedWindowClass -eq 'SunAwtFrame' -and
+                    $shellWindowKey -like 'terminal-emulator:jetbrains*')
+            )
+            $windowGroupKey = if ($isPreferredTerminal) {
+                'window:{0}' -f $rootHandle
+            } elseif (-not [string]::IsNullOrWhiteSpace($shellWindowKey)) {
+                'shell:' + $shellWindowKey.ToLowerInvariant()
+            } elseif ($rootHandle -ne 0) {
+                'window:{0}' -f $rootHandle
+            } else {
+                'session:{0}' -f $id
+            }
+            $item | Add-Member -NotePropertyName window_group_key -NotePropertyValue $windowGroupKey -Force
             $result += $item
         } catch { }
     }
@@ -213,19 +263,33 @@ function Get-PetSessions {
         @{ Expression = { Get-StatePriority ([string]$_.state) }; Descending = $true }, `
         @{ Expression = { [double]$_.at }; Descending = $true })
 
-    # The UI represents terminal windows, not individual Codex sessions. A
-    # window can contain multiple sessions over time, so collapse records that
-    # point at the same native window handle. Sessions without a captured
-    # handle stay separate rather than being merged incorrectly.
+    # Older builds emitted a shared "default" record when Codex supplied no
+    # hook JSON. During migration, attach that record to the newest real thread
+    # in the same cwd instead of showing a duplicate row.
+    $realSessionByCwd = @{}
+    foreach ($session in $sessions) {
+        $sessionId = [string]$session.session_id
+        $cwdKey = ([string]$session.cwd).Trim().ToLowerInvariant()
+        if ($sessionId -ne 'default' -and -not [string]::IsNullOrWhiteSpace($cwdKey)) {
+            if (-not $realSessionByCwd.ContainsKey($cwdKey) -or
+                [double]$session.at -gt [double]$realSessionByCwd[$cwdKey].at) {
+                $realSessionByCwd[$cwdKey] = $session
+            }
+        }
+    }
+    foreach ($session in $sessions) {
+        $cwdKey = ([string]$session.cwd).Trim().ToLowerInvariant()
+        if ([string]$session.session_id -eq 'default' -and $realSessionByCwd.ContainsKey($cwdKey)) {
+            $session.window_group_key = [string]$realSessionByCwd[$cwdKey].window_group_key
+        }
+    }
+
+    # The UI represents shell windows, not individual Codex sessions. Prefer
+    # stable terminal environment IDs (WT_SESSION, etc.) and fall back to a
+    # normalized native top-level HWND for legacy records.
     $windowGroups = @{}
     foreach ($session in $sessions) {
-        $windowHandle = if ($session.window_handle) { [long]$session.window_handle } else { 0L }
-        $windowProcessId = if ($session.window_process_id) { [uint32]$session.window_process_id } else { [uint32]0 }
-        $windowKey = if ($windowHandle -ne 0) {
-            'window:{0}:{1}' -f $windowHandle, $windowProcessId
-        } else {
-            'session:{0}' -f [string]$session.session_id
-        }
+        $windowKey = [string]$session.window_group_key
         if (-not $windowGroups.ContainsKey($windowKey)) {
             $windowGroups[$windowKey] = New-Object Collections.ArrayList
         }
@@ -239,10 +303,16 @@ function Get-PetSessions {
             @{ Expression = { Get-StatePriority ([string]$_.state) }; Descending = $true }, `
             @{ Expression = { [double]$_.at }; Descending = $true } | Select-Object -First 1
         $latest = $members | Sort-Object @{ Expression = { [double]$_.at }; Descending = $true } | Select-Object -First 1
+        $preferredTerminal = $members | Where-Object {
+            $_.window_handle -and [CodexPet.WindowFocus]::IsPreferredTerminal([long]$_.window_handle)
+        } | Sort-Object @{ Expression = { [double]$_.at }; Descending = $true } | Select-Object -First 1
+        $targetWindow = if ($null -ne $preferredTerminal) { $preferredTerminal } else { $latest }
         $windowRecord = $members | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_.window_title) } |
             Sort-Object @{ Expression = { [double]$_.at }; Descending = $true } | Select-Object -First 1
 
-        $displayName = if ($null -ne $windowRecord) {
+        $displayName = if (-not [string]::IsNullOrWhiteSpace([string]$targetWindow.window_title)) {
+            ([string]$targetWindow.window_title).Trim()
+        } elseif ($null -ne $windowRecord) {
             ([string]$windowRecord.window_title).Trim()
         } else {
             [string]$representative.display_name
@@ -258,9 +328,13 @@ function Get-PetSessions {
             cwd = [string]$representative.cwd
             at = [double]$representative.at
             transcript_path = [string]$representative.transcript_path
-            window_handle = if ($latest.window_handle) { [long]$latest.window_handle } else { 0L }
-            window_process_id = if ($latest.window_process_id) { [uint32]$latest.window_process_id } else { [uint32]0 }
-            window_title = if ($null -ne $windowRecord) { [string]$windowRecord.window_title } else { '' }
+            window_handle = if ($targetWindow.window_handle) {
+                [CodexPet.WindowFocus]::RootHandle([long]$targetWindow.window_handle)
+            } else { 0L }
+            window_process_id = if ($targetWindow.window_process_id) { [uint32]$targetWindow.window_process_id } else { [uint32]0 }
+            window_title = if ($targetWindow.window_title) {
+                [string]$targetWindow.window_title
+            } elseif ($null -ne $windowRecord) { [string]$windowRecord.window_title } else { '' }
             window_key = [string]$entry.Key
             session_count = $members.Count
             display_name = $displayName

@@ -25,13 +25,37 @@ using System.Text;
 namespace CodexPet {
     public static class WindowCapture {
         [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr window, uint flags);
+        [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] public static extern bool IsWindow(IntPtr window);
         [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr window, StringBuilder text, int count);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr window, StringBuilder text, int count);
+
+        public static IntPtr GetRootWindow(IntPtr window) {
+            if (window == IntPtr.Zero) return IntPtr.Zero;
+            var root = GetAncestor(window, 2);
+            return root == IntPtr.Zero ? window : root;
+        }
 
         public static string GetTitle(IntPtr window) {
             var value = new StringBuilder(512);
             GetWindowText(window, value, value.Capacity);
             return value.ToString();
+        }
+
+        public static string GetClass(IntPtr window) {
+            var value = new StringBuilder(256);
+            GetClassName(window, value, value.Capacity);
+            return value.ToString();
+        }
+
+        public static bool IsTerminalWindow(IntPtr window) {
+            var name = GetClass(window);
+            return name.Equals("CASCADIA_HOSTING_WINDOW_CLASS", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("ConsoleWindowClass", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("VirtualConsoleClass", StringComparison.OrdinalIgnoreCase)
+                || name.IndexOf("mintty", StringComparison.OrdinalIgnoreCase) >= 0
+                || name.IndexOf("PuTTY", StringComparison.OrdinalIgnoreCase) >= 0;
         }
     }
 }
@@ -63,7 +87,15 @@ if (-not [string]::IsNullOrWhiteSpace($raw)) {
     try { $event = $raw | ConvertFrom-Json } catch { $event = $null }
 }
 
-$sessionId = if ($event -and $event.session_id) { [string]$event.session_id } else { 'default' }
+$sessionId = if ($event -and $event.session_id) {
+    [string]$event.session_id
+} elseif ($event -and $event.thread_id) {
+    [string]$event.thread_id
+} elseif ($env:CODEX_THREAD_ID) {
+    [string]$env:CODEX_THREAD_ID
+} else {
+    'default'
+}
 $safeId = $sessionId -replace '[\\/:*?"<>|]', '_'
 if ([string]::IsNullOrWhiteSpace($safeId)) { $safeId = 'default' }
 $sessionFile = Join-Path $sessionsDir ($safeId + '.json')
@@ -87,17 +119,43 @@ if (Test-Path -LiteralPath $sessionFile -PathType Leaf) {
 $windowHandle = if ($previous -and $previous.window_handle) { [long]$previous.window_handle } else { 0L }
 $windowProcessId = if ($previous -and $previous.window_process_id) { [uint32]$previous.window_process_id } else { [uint32]0 }
 $windowTitle = if ($previous -and $previous.window_title) { [string]$previous.window_title } else { '' }
+$windowClass = if ($previous -and $previous.window_class) { [string]$previous.window_class } else { '' }
+
+$shellWindowKey = if ($env:WT_SESSION) {
+    'windows-terminal:' + $env:WT_SESSION.ToLowerInvariant()
+} elseif ($env:TERM_SESSION_ID) {
+    'terminal-session:' + $env:TERM_SESSION_ID.ToLowerInvariant()
+} elseif ($env:ConEmuPID) {
+    'conemu:' + $env:ConEmuPID
+} elseif ($env:VSCODE_PID) {
+    'vscode:' + $env:VSCODE_PID
+} elseif ($env:TERMINAL_EMULATOR) {
+    'terminal-emulator:' + $env:TERMINAL_EMULATOR.ToLowerInvariant()
+} else {
+    ''
+}
 
 # Session start and prompt submission occur while the user is in the terminal,
 # so they are the safest moments to remember the exact terminal window.
-if ($State -eq 'idle' -or $State -eq 'thinking' -or $windowHandle -eq 0) {
-    $window = [CodexPet.WindowCapture]::GetForegroundWindow()
+if ($State -eq 'idle' -or $State -eq 'thinking' -or $windowHandle -eq 0 -or
+    -not [CodexPet.WindowCapture]::IsWindow([IntPtr]$windowHandle)) {
+    $window = [CodexPet.WindowCapture]::GetRootWindow([CodexPet.WindowCapture]::GetForegroundWindow())
+    if ($window -ne [IntPtr]::Zero) {
+        $capturedClass = [CodexPet.WindowCapture]::GetClass($window)
+        $isTerminalWindow = [CodexPet.WindowCapture]::IsTerminalWindow($window) -or
+            ($env:TERMINAL_EMULATOR -eq 'JetBrains-JediTerm' -and $capturedClass -eq 'SunAwtFrame')
+        $existingValid = $windowHandle -ne 0 -and [CodexPet.WindowCapture]::IsWindow([IntPtr]$windowHandle)
+        if ($existingValid -and -not $isTerminalWindow) {
+            $window = [IntPtr]::Zero
+        }
+    }
     if ($window -ne [IntPtr]::Zero) {
         [uint32]$capturedProcessId = 0
         $null = [CodexPet.WindowCapture]::GetWindowThreadProcessId($window, [ref]$capturedProcessId)
         $windowHandle = $window.ToInt64()
         $windowProcessId = $capturedProcessId
         $windowTitle = [CodexPet.WindowCapture]::GetTitle($window)
+        $windowClass = [CodexPet.WindowCapture]::GetClass($window)
     }
 }
 
@@ -115,6 +173,8 @@ $record = [ordered]@{
     window_handle = $windowHandle
     window_process_id = $windowProcessId
     window_title = $windowTitle
+    window_class = $windowClass
+    shell_window_key = $shellWindowKey
 }
 
 $tempFile = Join-Path $sessionsDir ('.' + $safeId + '.' + [Guid]::NewGuid().ToString('N') + '.tmp')

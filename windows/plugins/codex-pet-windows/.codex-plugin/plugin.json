@@ -1,6 +1,6 @@
 {
   "name": "codex-pet-windows",
-  "version": "1.0.0+codex.20260810112905",
+  "version": "1.0.0+codex.20260810133819",
   "description": "Windows desktop pet that shows live Codex session status, aggregates multiple sessions, alerts for approvals, and focuses the matching terminal.",
   "author": {
     "name": "lishuying"
